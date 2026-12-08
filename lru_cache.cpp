@@ -23,6 +23,9 @@ class LRUCache{
     }
 
     void put(int key,int value){
+        if(capacity <=0 ){
+            return;
+        }
         if(mp.find(key) != mp.end()){
             lru.splice(lru.begin(), lru, mp[key]); // moves the item to front of the list
             mp[key]->second = value; // update the value
