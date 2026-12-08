@@ -18,7 +18,7 @@ using namespace std;
 class LRUCache {
 private:
     using Clock = chrono::steady_clock; // monotonic clock, not affected by system time changes
-
+    std::mutex cacheMutex;
     // One cache entry stored in the linked list.
     struct Node {
         int key;                  // kept here so eviction can also erase from the map
@@ -48,6 +48,7 @@ public:
         : capacity(capacity), ttl(chrono::milliseconds(ttl_ms)) {}
 
     int get(int key) {
+        lock_guard<mutex> lock(cacheMutex); 
         auto item = mp.find(key);
         if (item == mp.end()) {
             return -1; // key not present
@@ -65,6 +66,7 @@ public:
     }
 
     void put(int key, int value) {
+        lock_guard<mutex> lock(cacheMutex); 
         if (capacity <= 0) {
             return; // cache cannot hold anything
         }
