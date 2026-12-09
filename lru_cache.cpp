@@ -26,6 +26,7 @@ class LRUCache {
 private:
     int capacity;
     unordered_map<int, Node*> cache;
+    std::mutex mutex;
 
     Node* head;
     Node* tail;
@@ -56,6 +57,7 @@ private:
 
 public:
     LRUCache(int capacity) {
+        std::lock_guard<std::mutex> lock(mutex);
         this->capacity = capacity;
 
         head = new Node(0, 0, steady_clock::time_point());
