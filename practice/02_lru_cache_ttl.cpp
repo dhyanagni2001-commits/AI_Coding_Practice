@@ -49,6 +49,7 @@
  Build & run:  g++ -std=c++17 -Wall -pthread 02_lru_cache_ttl.cpp -o p2 && ./p2
 ================================================================================
 */
+#include <climits>
 #include <iostream>
 #include <list>
 #include <mutex>
@@ -57,24 +58,104 @@
 #include <vector>
 using namespace std;
 
+/*
+ Design:
+   - list<Node> order_: front = most recently used, back = least recently used.
+   - unordered_map<int, list<Node>::iterator> index_: key -> node in O(1) avg.
+   - Recency update uses list::splice(begin, list, it): relinks the node in
+     O(1) without copying or invalidating iterators stored in index_.
+     (list::remove(key) would be O(n) because it scans the whole list.)
+   - Expiry is lazy: an entry is checked only when get() touches it.
+     Expired entries still count toward capacity until they are read or reach
+     the LRU tail and get evicted.
+   - One mutex guards every public operation. get() needs it too: get() writes
+     (splice to front, erase expired), so two unlocked gets can corrupt list links.
+*/
 class SessionCache {
 public:
     explicit SessionCache(int capacity) : capacity_(capacity) {}
 
-    // TODO: implement. ttlMs <= 0 means never expires.
+    // ttlMs <= 0 means never expires. Re-putting a key resets its expiry.
     void put(int key, int value, long long ttlMs = 0, long long nowMs = 0) {
-        (void)key; (void)value; (void)ttlMs; (void)nowMs;
+        lock_guard<mutex> lock(mu_);
+        if (capacity_ <= 0) return;
+
+        const bool never = ttlMs <= 0;
+        const long long expiresAt = never ? LLONG_MAX : safeAdd(nowMs, ttlMs);
+
+        auto found = index_.find(key);
+        if (found != index_.end()) {
+            auto it = found->second;
+            it->value = value;
+            it->neverExpires = never;
+            it->expiresAt = expiresAt;
+            order_.splice(order_.begin(), order_, it);
+            return;
+        }
+
+        if (static_cast<int>(index_.size()) >= capacity_) {
+            // Evict LRU tail in O(1). See the eviction note at the bottom of the class.
+            index_.erase(order_.back().key);
+            order_.pop_back();
+        }
+
+        order_.push_front(Node{key, value, expiresAt, never});
+        index_[key] = order_.begin();
     }
 
-    // TODO: implement.
+    // Returns -1 if missing or expired. Expired entries are removed (lazy expiry).
     int get(int key, long long nowMs = 0) {
-        (void)key; (void)nowMs;
-        return -1;
+        lock_guard<mutex> lock(mu_);
+        auto found = index_.find(key);
+        if (found == index_.end()) return -1;
+
+        auto it = found->second;
+        if (isExpired(*it, nowMs)) {
+            order_.erase(it);
+            index_.erase(found);
+            return -1;
+        }
+        order_.splice(order_.begin(), order_, it);
+        return it->value;
     }
 
 private:
+    struct Node {
+        int key;
+        int value;
+        long long expiresAt;  // valid while now < expiresAt
+        bool neverExpires;
+    };
+
+    // Expired at exactly t + ttl: now >= expiresAt.
+    static bool isExpired(const Node& n, long long nowMs) {
+        return !n.neverExpires && nowMs >= n.expiresAt;
+    }
+
+    // now + ttl without signed overflow (UB). ttl > 0 here, so
+    // LLONG_MAX - ttl cannot overflow. On overflow, clamp to LLONG_MAX.
+    static long long safeAdd(long long nowMs, long long ttlMs) {
+        if (nowMs > LLONG_MAX - ttlMs) return LLONG_MAX;
+        return nowMs + ttlMs;
+    }
+
+    /*
+     Eviction note: the spec asks if an expired entry should be evicted before
+     the LRU one. We evict only the LRU tail, which keeps put() O(1). If the
+     tail is expired, it is the one evicted anyway. Finding an expired entry
+     anywhere else needs one of these:
+       - an O(n) scan of the list, or
+       - a second index ordered by expiry (min-heap or multimap), which makes
+         put/get/erase O(log n) and doubles the bookkeeping.
+     Neither is "cheap" against the O(1) requirement. A background sweeper
+     could free expired entries off the hot path, but it holds the same lock
+     and adds a thread to manage.
+    */
+
     int capacity_;
-    // TODO: your data structures + mutex
+    list<Node> order_;
+    unordered_map<int, list<Node>::iterator> index_;
+    mutex mu_;
 };
 
 // --------------------------------- TESTS ---------------------------------------
@@ -120,25 +201,61 @@ void testPart2() {
     CHECK(c.get(3, 18) == -1);
 }
 
+// Concurrency only: capacity holds every key, so no eviction can happen and
+// the result does not depend on thread scheduling.
 void testPart3() {
-    SessionCache c(1000);
+    const int kThreads = 8, kPerThread = 2000;
+    SessionCache c(kThreads * kPerThread);  // 16000
     vector<thread> ts;
-    for (int t = 0; t < 8; t++) {
+    for (int t = 0; t < kThreads; t++) {
         ts.emplace_back([&c, t] {
-            for (int i = 0; i < 2000; i++) {
+            for (int i = 0; i < kPerThread; i++) {
                 c.put(t * 10000 + i, i);
                 c.get(t * 10000 + i / 2);
             }
         });
     }
     for (auto& th : ts) th.join();
-    CHECK(c.get(7 * 10000 + 1999) == 1999);  // most recent write survives
+
+    int missing = 0;
+    for (int t = 0; t < kThreads; t++)
+        for (int i = 0; i < kPerThread; i++)
+            if (c.get(t * 10000 + i) != i) missing++;
+    CHECK(missing == 0);  // all 16000 distinct keys present with correct values
+}
+
+// Eviction only: single-threaded, so the LRU order is deterministic.
+void testEviction() {
+    SessionCache c(3);
+    c.put(1, 1);
+    c.put(2, 2);
+    c.put(3, 3);            // order (MRU..LRU): 3 2 1
+    CHECK(c.get(1) == 1);   // order: 1 3 2
+    c.put(4, 4);            // evicts 2
+    CHECK(c.get(2) == -1);
+    c.put(3, 33);           // update moves 3 to front: 3 4 1
+    c.put(5, 5);            // evicts 1
+    CHECK(c.get(1) == -1);
+    CHECK(c.get(3) == 33);
+    CHECK(c.get(4) == 4);
+    CHECK(c.get(5) == 5);
+
+    // Lazy expiry: an expired entry still holds a slot until read or evicted.
+    SessionCache e(2);
+    e.put(1, 1, /*ttl*/ 10, /*now*/ 0);
+    e.put(2, 2, 0, 0);
+    CHECK(e.get(2, 20) == 2);  // 1 is now LRU (and expired)
+    e.put(3, 3, 0, 20);        // evicts LRU tail = 1
+    CHECK(e.get(1, 20) == -1);
+    CHECK(e.get(2, 20) == 2);
+    CHECK(e.get(3, 20) == 3);
 }
 
 int main() {
     testPart1();
     testPart2();
     testPart3();
+    testEviction();
     cout << g_pass << " passed, " << g_fail << " failed\n";
     return g_fail ? 1 : 0;
 }
