@@ -48,15 +48,44 @@ struct ListNode {
     explicit ListNode(int v) : val(v), next(nullptr) {}
 };
 
-// TODO: Part 1
+// Part 1: iterative splice merge. O(n + m) time, O(1) extra space.
 ListNode* mergeTwoLists(ListNode* a, ListNode* b) {
-    (void)a; (void)b;
-    return nullptr;
+    ListNode dummy(0);          // stack anchor: no heap allocation
+    ListNode* tail = &dummy;    // last node of the result so far
+
+    while (a && b) {
+        if (a->val <= b->val) { // ties take a first, so the merge is stable
+            tail->next = a;
+            a = a->next;
+        } else {
+            tail->next = b;
+            b = b->next;
+        }
+        tail = tail->next;
+    }
+    tail->next = a ? a : b;     // attach the rest; it is already sorted
+    return dummy.next;          // first real node
 }
 
-// TODO: Part 2
+// Part 2: top-down merge sort. O(n log n) time, O(log n) recursion depth.
 ListNode* sortList(ListNode* head) {
-    return head;
+    if (!head || !head->next) return head;  // 0 or 1 node: already sorted
+
+    // slow stops at the end of the first half. fast starts one ahead so a
+    // 2-node list splits 1 + 1, not 2 + 0 (which would recurse forever).
+    ListNode* slow = head;
+    ListNode* fast = head->next;
+    while (fast && fast->next) {
+        slow = slow->next;
+        fast = fast->next->next;
+    }
+
+    ListNode* second = slow->next;  // start of the second half
+    slow->next = nullptr;           // separate the two halves
+
+    ListNode* left = sortList(head);
+    ListNode* right = sortList(second);
+    return mergeTwoLists(left, right);
 }
 
 // ------------------------------- HELPERS ---------------------------------------

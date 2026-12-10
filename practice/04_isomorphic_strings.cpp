@@ -47,10 +47,24 @@
 #include <vector>
 using namespace std;
 
-// TODO: implement
 bool sameShape(const string& s, const string& t) {
-    (void)s; (void)t;
-    return false;
+    if (s.size() != t.size()) return false;
+
+    // -1 means unset. Index by unsigned char so bytes >= 128 are safe.
+    int fwd[256], rev[256];
+    for (int i = 0; i < 256; ++i) { fwd[i] = -1; rev[i] = -1; }
+
+    for (size_t i = 0; i < s.size(); ++i) {
+        unsigned char a = static_cast<unsigned char>(s[i]);
+        unsigned char b = static_cast<unsigned char>(t[i]);
+        if (fwd[a] == -1 && rev[b] == -1) {
+            fwd[a] = b;  // record forward mapping s -> t
+            rev[b] = a;  // record reverse mapping t -> s
+        } else if (fwd[a] != b || rev[b] != a) {
+            return false;  // a already maps elsewhere, or b already claimed
+        }
+    }
+    return true;
 }
 
 // FOLLOW-UP (optional): group words with the same shape.
